@@ -1,0 +1,566 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+using System.Drawing.Imaging;
+using System.IO;
+
+namespace PAÝNT_PROJESÝ
+{
+    public partial class Form1 : Form
+    {
+        // =========================
+        // 1) TUVAL / ÇÝZÝM ALANI
+        // =========================
+
+        // sanalKagit: Üzerine çizim yaptýðýmýz gerçek "resim" (bitmap).
+        // PictureBox sadece bunu ekranda gösteriyor.
+        Bitmap sanalKagit;
+
+        // g: sanalKagit bitmap'inin üstüne çizim yapmak için Graphics nesnesi.
+        // DrawLine / DrawEllipse / DrawRectangle vs hep bu g ile çalýþýr.
+        Graphics g;
+
+
+        // =========================
+        // 2) MOUSE ÝLE ÇÝZÝM KONTROLÜ
+        // =========================
+
+        // ciziyorMu: mouse basýlý mý? Basýlýysa MouseMove'da çizeceðiz.
+        bool ciziyorMu = false;
+
+        // ilkNokta: serbest çizimde (kalem/silgi) çizgiyi bir önceki noktadan yeni noktaya çekeriz.
+        Point ilkNokta;
+
+
+        // =========================
+        // 3) KALEM / RENK / KALINLIK
+        // =========================
+
+        // kalem: çizimi yapan araç (renk + kalýnlýk + uç þekli vb.).
+        Pen kalem;
+
+        // seciliRenk: kullanýcý hangi rengi seçtiyse onu saklarýz.
+        // Silgiye geçince kaybolmasýn diye ayrý deðiþkende tutuyoruz.
+        Color seciliRenk = Color.Black;
+
+        // arkaPlanRengi: tuvalin arka plan rengi.
+        Color arkaPlanRengi = Color.White;
+
+        // kalemKalinlik: kalem modunda kullanýlacak kalýnlýk.
+        float kalemKalinlik = 5f;
+
+        // silgiKalinlik: silgi modunda kullanýlacak kalýnlýk.
+        float silgiKalinlik = 20f;
+
+        // silgiModu: þu an silgi mi açýk? ComboBox kalýnlýðý buna göre kalem/silgi kalýnlýðýna gider.
+        bool silgiModu = false;
+
+
+        // =========================
+        // 4) ARAÇLAR (KALEM / ÞEKÝLLER)
+        // =========================
+
+        // enum Arac: uygulamadaki modlarý/araçlarý temsil eder.
+        enum Arac { Kalem, Silgi, Cizgi, Dikdortgen, Daire, Ucgen }
+
+        // aktifArac: þu an hangi araç seçili?
+        Arac aktifArac = Arac.Kalem;
+
+
+        // =========================
+        // 5) ÞEKÝL ÇÝZERKEN PREVIEW (ÖNÝZLEME)
+        // =========================
+
+        // sekilCiziliyor: þekil aracý seçiliyken mouse basýlý mý? (preview aktif mi?)
+        bool sekilCiziliyor = false;
+
+        // baslangic: þekil çizmeye baþladýðýmýz nokta (mouse down noktasý).
+        Point baslangic;
+
+        // onizlemeKopya: þekil çizimi sýrasýnda her MouseMove'da bitmap'i geri yüklemek için
+        // "iþlem baþlamadan önceki görüntünün kopyasý". Böylece þekli sürükledikçe temiz preview olur.
+        Bitmap onizlemeKopya;
+
+
+        // =========================
+        // 6) UNDO / REDO (GERÝ / ÝLERÝ)
+        // =========================
+
+        // undo stack: her iþlem öncesi tuvalin kopyasýný buraya atýyoruz (Snapshot).
+        Stack<Bitmap> undo = new Stack<Bitmap>();
+
+        // redo stack: geri aldýðýmýz iþlemleri ileri alabilmek için burada tutuyoruz.
+        Stack<Bitmap> redo = new Stack<Bitmap>();
+
+
+        public Form1()
+        {
+            InitializeComponent();
+        }
+
+        // =========================
+        // SNAPSHOT (UNDO ÝÇÝN FOTOÐRAF ÇEK)
+        // =========================
+        private void Snapshot()
+        {
+            // Mantýk: Bir iþlem baþlamadan önce mevcut tuvali (bitmap) kopyalayýp undo’ya koyarýz.
+            // Böylece kullanýcý "geri al" derse bir önceki hale dönebilir.
+            undo.Push((Bitmap)sanalKagit.Clone());
+
+            // Yeni bir iþlem baþladýysa redo geçmiþi artýk geçersiz olur.
+            // Paint'te de böyledir: geri alýp sonra yeni çizim yaparsan ileri alma zinciri sýfýrlanýr.
+            foreach (var b in redo) b.Dispose();
+            redo.Clear();
+        }
+
+        // =========================
+        // FORM LOAD: TUVALÝ OLUÞTUR
+        // =========================
+        private void Form1_Load(object sender, EventArgs e)
+        {
+            // PictureBox boyutunda bitmap oluþtur
+            sanalKagit = new Bitmap(pbTuval.Width, pbTuval.Height);
+
+            // o bitmap'in üzerine çizim yapacaðýmýz Graphics
+            g = Graphics.FromImage(sanalKagit);
+
+            // Çizim kalitesini artýrýyoruz (pürüzsüz)
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.HighQuality;
+
+            // Arka planý belirlenen renge boyuyoruz
+            g.Clear(arkaPlanRengi);
+
+            // PictureBox'a görüntüyü veriyoruz
+            pbTuval.Image = sanalKagit;
+
+            // Kalemi oluþtur
+            kalem = new Pen(seciliRenk, kalemKalinlik);
+
+            // Kalem ucu ve birleþim yerleri "round" olursa çizgi daha pürüzsüz görünür
+            kalem.StartCap = LineCap.Round;
+            kalem.EndCap = LineCap.Round;
+            kalem.LineJoin = LineJoin.Round;
+        }
+
+
+        // =========================
+        // MOUSE MOVE: ÇÝZÝM + ÞEKÝL PREVIEW
+        // =========================
+        private void pbTuval_MouseMove(object sender, MouseEventArgs e)
+        {
+            // Mouse basýlý deðilse hiçbir þey yapma
+            if (!ciziyorMu) return;
+
+            // --- 1) Kalem/Silgi modunda serbest çizim ---
+            if (aktifArac == Arac.Kalem || aktifArac == Arac.Silgi)
+            {
+                // Bir önceki noktadan þu anki noktaya çizgi çek
+                g.DrawLine(kalem, ilkNokta, e.Location);
+
+                // Yeni baþlangýç noktasýný güncelle
+                ilkNokta = e.Location;
+
+                // Ekraný yeniden çizdir
+                pbTuval.Invalidate();
+                return;
+            }
+
+            // --- 2) Þekil modunda preview ---
+            // Þekil çizimi sýrasýnda amaç: mouse sürükledikçe þekil “canlý” görünsün.
+            if (sekilCiziliyor)
+            {
+                // ÖNEMLÝ: Her hareket ettiðinde önce eski görüntüyü geri yükleyip
+                // yeni þekli onun üstüne çiziyoruz.
+                // Böylece önceki preview çizgileri birikmiyor, temiz görünüm oluyor.
+
+                sanalKagit.Dispose();
+                sanalKagit = (Bitmap)onizlemeKopya.Clone();
+
+                g.Dispose();
+                g = Graphics.FromImage(sanalKagit);
+
+                // kalite ayarlarýný tekrar ver (g yeniden oluþtu çünkü)
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+
+                // baslangic -> current konum arasý preview þekli çiz
+                CizSekilPreview(baslangic, e.Location);
+
+                // PictureBox güncellenen bitmap'i göstersin
+                pbTuval.Image = sanalKagit;
+                pbTuval.Invalidate();
+            }
+        }
+
+
+        // =========================
+        // MOUSE DOWN: ÝÞLEM BAÞLAT
+        // =========================
+        private void pbTuval_MouseDown(object sender, MouseEventArgs e)
+        {
+            // Her çizim/iþlem baþlamadan önce Snapshot alýyoruz ki Undo çalýþsýn
+            Snapshot();
+
+            ciziyorMu = true;
+            ilkNokta = e.Location;
+
+            // Eðer seçili araç þekilse, preview modunu baþlat
+            if (aktifArac == Arac.Cizgi || aktifArac == Arac.Dikdortgen || aktifArac == Arac.Daire || aktifArac == Arac.Ucgen)
+            {
+                sekilCiziliyor = true;
+                baslangic = e.Location;
+
+                // Þekil çizmeye baþlamadan önce tuvalin kopyasýný alýyoruz.
+                // MouseMove'da sürekli buna dönüp tekrar çiziyoruz.
+                onizlemeKopya = (Bitmap)sanalKagit.Clone();
+            }
+        }
+
+
+        // =========================
+        // MOUSE UP: ÝÞLEM BÝTÝR
+        // =========================
+        private void pbTuval_MouseUp(object sender, MouseEventArgs e)
+        {
+            ciziyorMu = false;
+
+            if (sekilCiziliyor)
+            {
+                // MouseUp'ta artýk preview bitti ve son hal kalýcý olmuþ oldu.
+                sekilCiziliyor = false;
+
+                // kopyayý dispose ederek bellekten temizliyoruz
+                onizlemeKopya?.Dispose();
+                onizlemeKopya = null;
+
+                pbTuval.Invalidate();
+            }
+        }
+
+
+        // =========================
+        // RENK BUTONLARI
+        // =========================
+        private void btnSiyah_Click(object sender, EventArgs e)
+        {
+            seciliRenk = Color.Black;         // seçili rengi kaydet
+            silgiModu = false;                // silgi modundan çýk
+            kalem.Color = seciliRenk;         // kalemi seçili renge al
+            kalem.Width = kalemKalinlik;      // kalýnlýðý kalem kalýnlýðýna çek
+            toolStripComboBox1.SelectedItem = kalemKalinlik.ToString();
+        }
+
+        private void btnYesil_Click(object sender, EventArgs e)
+        {
+            seciliRenk = Color.Green;
+            silgiModu = false;
+            kalem.Color = seciliRenk;
+            kalem.Width = kalemKalinlik;
+            toolStripComboBox1.SelectedItem = kalemKalinlik.ToString();
+        }
+
+        private void btnMavi_Click(object sender, EventArgs e)
+        {
+            seciliRenk = Color.Blue;
+            silgiModu = false;
+            kalem.Color = seciliRenk;
+            kalem.Width = kalemKalinlik;
+            toolStripComboBox1.SelectedItem = kalemKalinlik.ToString();
+        }
+
+        private void btnKýrmýzý_Click(object sender, EventArgs e)
+        {
+            seciliRenk = Color.Red;
+            silgiModu = false;
+            kalem.Color = seciliRenk;
+            kalem.Width = kalemKalinlik;
+            toolStripComboBox1.SelectedItem = kalemKalinlik.ToString();
+        }
+
+        private void btnSari_Click(object sender, EventArgs e)
+        {
+            seciliRenk = Color.Yellow;
+            silgiModu = false;
+            kalem.Color = seciliRenk;
+            kalem.Width = kalemKalinlik;
+            toolStripComboBox1.SelectedItem = kalemKalinlik.ToString();
+        }
+
+
+        // =========================
+        // SÝLGÝ
+        // =========================
+        private void btnSilgi_Click(object sender, EventArgs e)
+        {
+            silgiModu = true;             // comboBox kalýnlýðý artýk silgiKalinlik'i deðiþtirir
+            aktifArac = Arac.Silgi;       // araç silgi
+            kalem.Color = arkaPlanRengi;  // silgi: arka plan rengiyle boyuyoruz (senin sistemin)
+            kalem.Width = silgiKalinlik;  // silgi kalýnlýðý
+            toolStripComboBox1.SelectedItem = silgiKalinlik.ToString();
+        }
+
+
+        // =========================
+        // TÜMÜNÜ SÝL
+        // =========================
+        private void btnTumSil_Click(object sender, EventArgs e)
+        {
+            Snapshot();                 // silmeden önce undo için kaydet
+            g.Clear(arkaPlanRengi);     // tüm bitmap'i arka plan rengine boya (her þey silinir)
+            pbTuval.Invalidate();
+        }
+
+
+        // =========================
+        // PALET (CUSTOM RENK)
+        // =========================
+        private void btnPalet_Click(object sender, EventArgs e)
+        {
+            if (colorDialog1.ShowDialog() == DialogResult.OK)
+            {
+                seciliRenk = colorDialog1.Color; // yeni renk seçildi
+                silgiModu = false;               // silgi kapansýn
+                kalem.Color = seciliRenk;
+                kalem.Width = kalemKalinlik;
+            }
+        }
+
+
+        // =========================
+        // ARKA PLAN RENGÝ DEÐÝÞTÝR
+        // =========================
+        private void btnArkaPlan_Click(object sender, EventArgs e)
+        {
+            if (colorDialog1.ShowDialog() == DialogResult.OK)
+            {
+                Snapshot(); // arka plan deðiþimi de bir iþlemdir, geri alýnabilir olmalý
+
+                arkaPlanRengi = colorDialog1.Color;
+
+                // Burada bütün çizimler gider (sen istemiyorum demiþtin, bu doðru davranýþ)
+                g.Clear(arkaPlanRengi);
+
+                pbTuval.Invalidate();
+            }
+        }
+
+
+        // =========================
+        // KAYDET
+        // =========================
+        private void btnKaydet_Click(object sender, EventArgs e)
+        {
+            SaveFileDialog kaydet = new SaveFileDialog();
+            kaydet.Filter = "PNG Dosyasý|*.png|JPG Dosyasý|*.jpg";
+            if (kaydet.ShowDialog() == DialogResult.OK)
+            {
+                // sanalKagit zaten canvas olduðu için direk kaydediyoruz
+                sanalKagit.Save(kaydet.FileName);
+                MessageBox.Show("Baþarýyla Kaydedildi!");
+            }
+        }
+
+
+        // =========================
+        // KALEM MODU (SÝLGÝDEN ÇIK)
+        // =========================
+        private void btnKalem_Click(object sender, EventArgs e)
+        {
+            silgiModu = false;
+            aktifArac = Arac.Kalem;
+
+            kalem.Color = seciliRenk;
+            kalem.Width = kalemKalinlik;
+
+            toolStripComboBox1.SelectedItem = kalemKalinlik.ToString();
+        }
+
+
+        // =========================
+        // ÞEKÝL PREVIEW ÇÝZÝMÝ
+        // =========================
+        private void CizSekilPreview(Point p1, Point p2)
+        {
+            // p1 ve p2 arasýnda düzgün bir dikdörtgen alan hesaplýyoruz
+            Rectangle r = GetRect(p1, p2);
+
+            // aktif araca göre þekli çiziyoruz
+            switch (aktifArac)
+            {
+                case Arac.Cizgi:
+                    g.DrawLine(kalem, p1, p2);
+                    break;
+
+                case Arac.Dikdortgen:
+                    g.DrawRectangle(kalem, r);
+                    break;
+
+                case Arac.Daire:
+                    g.DrawEllipse(kalem, r);
+                    break;
+
+                case Arac.Ucgen:
+                    // üçgeni, r dikdörtgeninin içine oturtuyoruz
+                    Point a = new Point(r.Left + r.Width / 2, r.Top);   // üst orta
+                    Point b = new Point(r.Left, r.Bottom);             // sol alt
+                    Point c = new Point(r.Right, r.Bottom);            // sað alt
+                    g.DrawPolygon(kalem, new[] { a, b, c });
+                    break;
+            }
+        }
+
+        // p1 ve p2’den "sol üst köþe + geniþlik/yükseklik" hesaplar
+        private Rectangle GetRect(Point p1, Point p2)
+        {
+            int x = Math.Min(p1.X, p2.X);
+            int y = Math.Min(p1.Y, p2.Y);
+            int w = Math.Abs(p1.X - p2.X);
+            int h = Math.Abs(p1.Y - p2.Y);
+            return new Rectangle(x, y, w, h);
+        }
+
+
+        // =========================
+        // ÞEKÝL TOOLSTRIP BUTONLARI
+        // =========================
+        private void btnUcgen_Click(object sender, EventArgs e)
+        {
+            aktifArac = Arac.Ucgen;
+            silgiModu = false;
+        }
+
+        private void btnKare_Click(object sender, EventArgs e)
+        {
+            // DÝKKAT: burasý isimle çeliþiyor.
+            // btnKare diyorsun ama Arac.Cizgi seçiyorsun. (muhtemelen yanlýþ)
+            aktifArac = Arac.Cizgi;
+            silgiModu = false;
+        }
+
+        private void btnYuvarlak_Click(object sender, EventArgs e)
+        {
+            aktifArac = Arac.Daire;
+            silgiModu = false;
+        }
+
+        private void btnDikdortgen_Click(object sender, EventArgs e)
+        {
+            aktifArac = Arac.Dikdortgen;
+            silgiModu = false;
+        }
+
+
+        // =========================
+        // KALINLIK COMBOBOX
+        // =========================
+        private void toolStripComboBox1_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            // combobox'ta seçili item varsa al
+            var item = toolStripComboBox1.SelectedItem;
+            if (item == null) return;
+
+            // güvenli parse (string deðilse ya da sayý deðilse çalýþmaz ama hata da vermez)
+            if (!float.TryParse(item.ToString(), out float secilen)) return;
+
+            // silgi modundaysa silgi kalýnlýðý deðiþir
+            if (silgiModu)
+            {
+                silgiKalinlik = secilen;
+                kalem.Width = silgiKalinlik;
+            }
+            else // deðilse kalem kalýnlýðý deðiþir
+            {
+                kalemKalinlik = secilen;
+                kalem.Width = kalemKalinlik;
+            }
+        }
+
+
+        // =========================
+        // RESÝM EKLE (CANVAS'A BAS)
+        // =========================
+        private void btnResimEkle_Click(object sender, EventArgs e)
+        {
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Filter = "Resimler|*.png;*.jpg;*.jpeg;*.bmp";
+                if (ofd.ShowDialog() != DialogResult.OK) return;
+
+                // RESÝM EKLEME de bir iþlemdir -> Undo çalýþsýn istiyorsan Snapshot() burada olmalý.
+                // (Þu an yok. Ýstersen ekleriz.)
+                // Snapshot();
+
+                using (Image img = Image.FromFile(ofd.FileName))
+                {
+                    // resmi tuvale sýðdýrýyoruz
+                    g.DrawImage(img, new Rectangle(0, 0, pbTuval.Width, pbTuval.Height));
+                }
+
+                pbTuval.Invalidate();
+            }
+        }
+
+
+        // =========================
+        // UNDO (GERÝ AL)
+        // =========================
+        private void btnGeriAl_Click(object sender, EventArgs e)
+        {
+            if (undo.Count == 0) return;
+
+            // Þu anki görüntüyü redo'ya koy (ileriye dönebilmek için)
+            redo.Push((Bitmap)sanalKagit.Clone());
+
+            // Undo'dan bir önceki görüntüyü alýp tuval yapýyoruz
+            sanalKagit.Dispose();
+            sanalKagit = undo.Pop();
+
+            // Graphics eski bitmap'e baðlýydý, yeni bitmap için yeniden oluþturmak þart
+            g.Dispose();
+            g = Graphics.FromImage(sanalKagit);
+
+            // kalite ayarlarý tekrar
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.HighQuality;
+
+            // ekrana bas
+            pbTuval.Image = sanalKagit;
+            pbTuval.Invalidate();
+        }
+
+
+        // =========================
+        // REDO (ÝLERÝ AL)
+        // =========================
+        private void btnÝleriAl_Click(object sender, EventArgs e)
+        {
+            if (redo.Count == 0) return;
+
+            // Þu anki görüntüyü undo'ya koy (geri tekrar alabilmek için)
+            undo.Push((Bitmap)sanalKagit.Clone());
+
+            // Redo'dan bir sonraki görüntüyü al
+            sanalKagit.Dispose();
+            sanalKagit = redo.Pop();
+
+            // Graphics'i yeni bitmap'e baðla
+            g.Dispose();
+            g = Graphics.FromImage(sanalKagit);
+
+            // kalite ayarlarý tekrar
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.HighQuality;
+
+            // ekrana bas
+            pbTuval.Image = sanalKagit;
+            pbTuval.Invalidate();
+        }
+    }
+}
